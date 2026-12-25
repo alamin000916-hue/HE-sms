@@ -25,6 +25,8 @@ class SettingsActivity : Activity() {
     private lateinit var gatewayPill: TextView
     private lateinit var statsText: TextView
     private lateinit var defaultSmsPill: TextView
+    private lateinit var gatewayStatusNote: TextView
+    private var pendingStartAfterDefaultSms = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,6 +105,16 @@ class SettingsActivity : Activity() {
             ).apply { bottomMargin = SmsHelper.dp(this@SettingsActivity, 14) }
         }
         gwCard.addView(gatewayPill)
+        gatewayStatusNote = TextView(this).apply {
+            textSize = 12f
+            setTextColor(SmsHelper.TEXT_SECONDARY)
+            visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = SmsHelper.dp(this@SettingsActivity, 10) }
+        }
+        gwCard.addView(gatewayStatusNote)
 
         gwCard.addView(fieldLabel("স্কুলের HTTPS URL"))
         urlInput = makeInput("https://att.hajiganjexpress.com", GatewayPrefs.baseUrl(this).ifEmpty { "https://att.hajiganjexpress.com" })
@@ -179,7 +191,7 @@ class SettingsActivity : Activity() {
             setTextColor(SmsHelper.PRIMARY)
         })
         infoCard.addView(TextView(this).apply {
-            text = "মেসেজিং ও School ERP SMS Gateway\nভার্সন ২.৪.০"
+            text = "মেসেজিং ও School ERP SMS Gateway\nভার্সন ২.৪.১"
             textSize = 13.5f
             setTextColor(SmsHelper.TEXT_SECONDARY)
             setLineSpacing(SmsHelper.dp(this@SettingsActivity, 3).toFloat(), 1f)
@@ -206,6 +218,20 @@ class SettingsActivity : Activity() {
         gatewayPill.text = if (running) "● গেটওয়ে চালু আছে" else "○ গেটওয়ে বন্ধ আছে"
         gatewayPill.setTextColor(if (running) SmsHelper.PRIMARY else SmsHelper.TEXT_SECONDARY)
         gatewayPill.background = SmsHelper.roundedBg(if (running) SmsHelper.PRIMARY_SOFT else SmsHelper.CHIP_BG, 16f, context = this)
+
+        val err = GatewayPrefs.lastError(this)
+        val lastPoll = GatewayPrefs.lastPollAt(this)
+        if (err.isNotEmpty()) {
+            gatewayStatusNote.text = "সর্বশেষ ত্রুটি: $err"
+            gatewayStatusNote.setTextColor(SmsHelper.DANGER)
+            gatewayStatusNote.visibility = android.view.View.VISIBLE
+        } else if (running && lastPoll > 0L) {
+            gatewayStatusNote.text = "সর্বশেষ সার্ভার সংযোগ: ${SmsHelper.formatBubbleTime(lastPoll)}"
+            gatewayStatusNote.setTextColor(SmsHelper.PRIMARY)
+            gatewayStatusNote.visibility = android.view.View.VISIBLE
+        } else {
+            gatewayStatusNote.visibility = android.view.View.GONE
+        }
 
         val isDefault = SmsHelper.isDefaultSmsApp(this)
         defaultSmsPill.text = if (isDefault) "✓ Default SMS App সেট আছে" else "⚠ Default SMS App সেট নেই"
@@ -278,18 +304,26 @@ class SettingsActivity : Activity() {
     }
 
     private fun requestDefaultSmsApp() {
+        if (SmsHelper.isDefaultSmsApp(this)) {
+            refreshStatuses()
+            Toast.makeText(this, "ইতিমধ্যেই Default SMS App হিসেবে সেট আছে", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val rm = getSystemService(RoleManager::class.java)
-            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_SMS) && !rm.isRoleHeld(RoleManager.ROLE_SMS)) {
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
                 startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 101)
             } else {
-                Toast.makeText(this, "ইতিমধ্যেই Default SMS App হিসেবে সেট আছে", Toast.LENGTH_SHORT).show()
+                val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).apply {
+                    putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+                }
+                startActivityForResult(intent, 101)
             }
         } else {
             val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).apply {
                 putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
             }
-            startActivity(intent)
+            startActivityForResult(intent, 101)
         }
     }
 
@@ -314,26 +348,42 @@ class SettingsActivity : Activity() {
         }
         GatewayPrefs.save(this, base, secret)
         if (!SmsHelper.isDefaultSmsApp(this)) {
+            pendingStartAfterDefaultSms = true
             Toast.makeText(this, "আগে অ্যাপটিকে Default SMS App করুন", Toast.LENGTH_LONG).show()
             requestDefaultSmsApp()
             return
         }
-        GatewayPrefs.setEnabled(this, true)
-        val required = mutableListOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE)
-        if (Build.VERSION.SDK_INT >= 33) required.add(Manifest.permission.POST_NOTIFICATIONS)
-        val missing = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) {
-            requestPermissions(missing.toTypedArray(), 100)
+        pendingStartAfterDefaultSms = false
+        val coreRequired = listOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE)
+        val missingCore = coreRequired.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missingCore.isNotEmpty()) {
+            requestPermissions(missingCore.toTypedArray(), 100)
             return
         }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "নোটিফিকেশন বন্ধ থাকলেও গেটওয়ে চালু হবে", Toast.LENGTH_SHORT).show()
+        }
+        GatewayPrefs.setEnabled(this, true)
+        GatewayPrefs.setLastError(this, "")
         val i = Intent(this, SmsGatewayService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
-        GatewayPrefs.setRunning(this, true)
-        refreshStatuses()
-        Toast.makeText(this, "হাজীগঞ্জ এক্সপ্রেস গেটওয়ে চালু হয়েছে", Toast.LENGTH_SHORT).show()
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        }
+        if (started.isSuccess) {
+            GatewayPrefs.setRunning(this, true)
+            refreshStatuses()
+            Toast.makeText(this, "হাজীগঞ্জ এক্সপ্রেস গেটওয়ে চালু হয়েছে", Toast.LENGTH_SHORT).show()
+        } else {
+            val err = started.exceptionOrNull()?.message ?: "সার্ভিস চালু করা যায়নি"
+            GatewayPrefs.setRunning(this, false)
+            GatewayPrefs.setLastError(this, err)
+            refreshStatuses()
+            Toast.makeText(this, "গেটওয়ে চালু হয়নি: $err", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun stopGateway() {
+        pendingStartAfterDefaultSms = false
         GatewayPrefs.setEnabled(this, false)
         stopService(Intent(this, SmsGatewayService::class.java))
         GatewayPrefs.setRunning(this, false)
@@ -341,9 +391,30 @@ class SettingsActivity : Activity() {
         Toast.makeText(this, "গেটওয়ে বন্ধ করা হয়েছে", Toast.LENGTH_SHORT).show()
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 101) {
+            refreshStatuses()
+            if (SmsHelper.isDefaultSmsApp(this) && pendingStartAfterDefaultSms) {
+                startGateway()
+            } else if (!SmsHelper.isDefaultSmsApp(this) && pendingStartAfterDefaultSms) {
+                pendingStartAfterDefaultSms = false
+                Toast.makeText(this, "Default SMS App সেট করা হয়নি", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 100 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startGateway()
+        if (requestCode == 100) {
+            val hasCore = checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+            if (hasCore) {
+                startGateway()
+            } else {
+                Toast.makeText(this, "SMS ও Phone পারমিশন ছাড়া গেটওয়ে চালু হবে না। App Info → Permissions থেকে চালু করুন।", Toast.LENGTH_LONG).show()
+            }
+        }
         refreshStatuses()
     }
 }
