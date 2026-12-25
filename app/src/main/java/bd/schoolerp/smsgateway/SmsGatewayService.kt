@@ -33,6 +33,7 @@ class SmsGatewayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!GatewayPrefs.ready(this)) {
+            GatewayPrefs.setLastError(this, "সঠিক HTTPS URL এবং ৩২+ অক্ষরের Device Token পাওয়া যায়নি।")
             GatewayPrefs.setRunning(this, false)
             stopSelf()
             return START_NOT_STICKY
@@ -43,8 +44,14 @@ class SmsGatewayService : Service() {
                 try {
                     val context = this@SmsGatewayService
                     ReportQueue.flush(context)
-                    if (recentParts() >= 25) { delay(60000); continue }
+                    if (recentParts() >= 25) {
+                        GatewayPrefs.setLastError(context, "৩০ মিনিটে ২৫+ SMS পার্ট হয়ে গেছে, বিরতিতে আছে।")
+                        delay(60000)
+                        continue
+                    }
                     val result = ApiClient.request(GatewayPrefs.baseUrl(context), GatewayPrefs.token(context), "/api/sms-gateway/pull")
+                    GatewayPrefs.setLastPollAt(context, System.currentTimeMillis())
+                    GatewayPrefs.setLastError(context, "")
                     val job = result.optJSONObject("job")
                     if (job != null) {
                         sendJob(job)
@@ -52,7 +59,9 @@ class SmsGatewayService : Service() {
                     } else {
                         delay((result.optInt("poll_after_seconds", 15).coerceIn(5, 60) * 1000L))
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                    GatewayPrefs.setLastError(this@SmsGatewayService, msg)
                     delay(15000)
                 }
             }
