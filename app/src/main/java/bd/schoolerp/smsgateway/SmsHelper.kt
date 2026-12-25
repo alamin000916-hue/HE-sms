@@ -1,6 +1,7 @@
 package bd.schoolerp.smsgateway
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -188,6 +189,12 @@ object SmsHelper {
     }
 
     fun isDefaultSmsApp(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = context.getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
+                return rm.isRoleHeld(RoleManager.ROLE_SMS)
+            }
+        }
         return Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     }
 }
